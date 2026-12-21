@@ -15,16 +15,19 @@ from orthograd import OrthoGrad
 @dataclass
 class Config:
     weight_decay: float = 1.0
-    seed: int = 0              
+    seed: int = 0
     lr: float = 1e-3
     beta1: float = 0.9
-    beta2: float = 0.99        
-    adam_eps: float = 1e-25   
+    beta2: float = 0.99
+    adam_eps: float = 1e-25
     train_frac: float = 0.4
-    max_steps: int = 10_000    
+    max_steps: int = 10_000
     eval_every: int = 10       
-    threshold: float = 0.99    
-    patience: int = 1_000      
+    fine_eval_until: int = 2_000
+    eval_every_late: int = 100
+    threshold: float = 0.99
+    collapse_confirm: float = 0.1  # test acc below this (after peaking >= 0.5) = collapsed
+    after_collapse: int = 500      # keep training this many steps after a confirmed collapse
     d_model: int = 64
     n_heads: int = 4
     d_mlp: int = 256
@@ -53,19 +56,29 @@ def grad_weight_cosine(params):
     return (torch.dot(w, g) / (w.norm() * g.norm())).item()
 
 
+def is_eval_step(step, cfg):
+    every = cfg.eval_every if step <= cfg.fine_eval_until else cfg.eval_every_late
+    return step % every == 0
+
+
 def train(cfg, out_dir="results", verbose=True):
     torch.set_num_threads(1)
     (x_tr, y_tr), (x_te, y_te) = get_data(cfg.train_frac, cfg.seed)
     torch.manual_seed(cfg.seed)
     model = Transformer(cfg.d_model, cfg.n_heads, cfg.d_mlp)
-    params = list(model.parameters())
+    named = list(model.named_parameters())
+    params = [p for _, p in named]
     opt = OrthoGrad(params, torch.optim.AdamW, lr=cfg.lr, betas=(cfg.beta1, cfg.beta2),
                     eps=cfg.adam_eps, weight_decay=cfg.weight_decay)
     loss_fn = torch.nn.CrossEntropyLoss()
 
     history = []
     step_train = step_test = None  # first eval step where train or test acc >= threshold
-    held_since = None              # step since which test acc has stayed >= threshold
+    peak_test = 0.0
+    last_drop = None               # latest eval step where test acc fell from >= 0.5 to < 0.5
+    prev_test = 0.0
+    collapse = None                # filled in once a collapse is confirmed
+    stop_at = cfg.max_steps
     status = None
     t0 = time.perf_counter()
 
@@ -76,53 +89,59 @@ def train(cfg, out_dir="results", verbose=True):
         loss = loss_fn(logits, y_tr)
         loss.backward()
 
-        if step % cfg.eval_every == 0:
+        if is_eval_step(step, cfg) or step == stop_at:
             # all numbers below describe the weights after `step` updates
             with torch.no_grad():
                 test_logits = model(x_te)
+                tensor_norms = {n: p.detach().norm().item() for n, p in named}
                 row = dict(
                     step=step,
                     train_loss=loss.item(),
                     train_acc=accuracy(logits, y_tr),
                     test_loss=loss_fn(test_logits, y_te).item(),
                     test_acc=accuracy(test_logits, y_te),
-                    weight_norm=math.sqrt(sum((p.detach() ** 2).sum().item() for p in params)),
+                    weight_norm=math.sqrt(sum(v ** 2 for v in tensor_norms.values())),
+                    tensor_norms=tensor_norms,
                     collapse_frac=collapse_fraction(logits.detach(), y_tr),
                     grad_cosine=grad_weight_cosine(params),
                 )
             history.append(row)
+            test_acc = row["test_acc"]
 
             if not math.isfinite(row["train_loss"]):
                 status = "diverged"
                 break
             if step_train is None and row["train_acc"] >= cfg.threshold:
                 step_train = step
-            if row["test_acc"] >= cfg.threshold:
-                if step_test is None:
-                    step_test = step
-                if held_since is None:
-                    held_since = step
-                if step - held_since >= cfg.patience:
-                    status = "grokked"
-                    break
-            else:
-                held_since = None
+            if step_test is None and test_acc >= cfg.threshold:
+                step_test = step
+            peak_test = max(peak_test, test_acc)
+
+            if prev_test >= 0.5 > test_acc:
+                last_drop = row
+            if (collapse is None and peak_test >= 0.5 and last_drop is not None
+                    and test_acc < cfg.collapse_confirm):
+                collapse = dict(step=last_drop["step"], weight_norm=last_drop["weight_norm"],
+                                tensor_norms=last_drop["tensor_norms"])
+                stop_at = min(cfg.max_steps, step + cfg.after_collapse)
+            prev_test = test_acc
 
             if verbose and step % 1000 == 0:
-                print(f"step {step:6d}  train {row['train_acc']:.3f}  test {row['test_acc']:.3f}  "
+                print(f"step {step:6d}  train {row['train_acc']:.3f}  test {test_acc:.3f}  "
                       f"norm {row['weight_norm']:6.2f}  cos {row['grad_cosine']:+.3f}  "
                       f"collapse {row['collapse_frac']:.3f}")
 
-        if step < cfg.max_steps:
-            opt.step()
+        if step >= stop_at:
+            break
+        opt.step()
 
-    if status is None:  # hit the step cap
-        if step_train is None:
-            status = "never_fit"
-        elif step_test is None:
-            status = "memorized_only"
+    if status is None:
+        if collapse is not None:
+            status = "collapsed"
+        elif peak_test < 0.5:
+            status = "never_learned"
         else:
-            status = "unstable"  # reached the test threshold but didn't stay there
+            status = "no_collapse"  # learned and was still working at the step cap
 
     result = dict(
         name=run_name(cfg),
@@ -131,6 +150,10 @@ def train(cfg, out_dir="results", verbose=True):
         step_train=step_train,
         step_test=step_test,
         delay=(step_test - step_train) if (step_train is not None and step_test is not None) else None,
+        peak_test=peak_test,
+        collapse_step=collapse["step"] if collapse else None,
+        collapse_norm=collapse["weight_norm"] if collapse else None,
+        collapse_tensor_norms=collapse["tensor_norms"] if collapse else None,
         seconds=round(time.perf_counter() - t0, 1),
         history=history,
     )
@@ -143,8 +166,9 @@ def train(cfg, out_dir="results", verbose=True):
     os.replace(path + ".tmp", path)
 
     if verbose:
-        print(f"{result['name']}: {status}, train@{step_train}, test@{step_test}, "
-              f"delay {result['delay']}, {result['seconds']} s -> {path}")
+        norm = f"{result['collapse_norm']:.2f}" if collapse else None
+        print(f"{result['name']}: {status}, delay {result['delay']}, collapse at step "
+              f"{result['collapse_step']} (norm {norm}), {result['seconds']} s -> {path}")
     return result
 
 
