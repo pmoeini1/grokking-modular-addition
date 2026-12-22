@@ -38,7 +38,7 @@ def get_model(source, seed, out_dir):
     if not os.path.exists(path):
         train(cfg, out_dir=folder, verbose=False, save_model=True)
     model = Transformer(cfg.d_model, cfg.n_heads, cfg.d_mlp)
-    model.load_state_dict(torch.load(path))
+    model.load_state_dict(torch.load(path, weights_only=True))
     return model, cfg
 
 
