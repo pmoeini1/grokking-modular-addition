@@ -61,7 +61,7 @@ def is_eval_step(step, cfg):
     return step % every == 0
 
 
-def train(cfg, out_dir="results", verbose=True):
+def train(cfg, out_dir="results", verbose=True, save_model=False):
     torch.set_num_threads(1)
     (x_tr, y_tr), (x_te, y_te) = get_data(cfg.train_frac, cfg.seed)
     torch.manual_seed(cfg.seed)
@@ -164,6 +164,8 @@ def train(cfg, out_dir="results", verbose=True):
     with open(path + ".tmp", "w") as f:
         json.dump(result, f)
     os.replace(path + ".tmp", path)
+    if save_model:  # final weights, for experiments that reuse the trained model
+        torch.save(model.state_dict(), os.path.join(out_dir, run_name(cfg) + ".pt"))
 
     if verbose:
         norm = f"{result['collapse_norm']:.2f}" if collapse else None
